@@ -1,0 +1,5 @@
+#!/bin/sh
+# Launcher for the Fernweave build tool.
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH= cd -- "$DIR/../.." && pwd)
+exec "$ROOT/fweave" run --max-steps 4000000000 "$DIR/src/build.fweave" -- "$@"

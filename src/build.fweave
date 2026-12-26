@@ -1,0 +1,248 @@
+# Fernweave build tool (fweave-build)
+#
+# Reads a simple line-oriented manifest (default: fernweave.build):
+#
+#   # comment
+#   outdir dist
+#   compiler subprojects/compiler/fweavec
+#   default app
+#   target app src/app.fweave
+#   target lib src/lib.fweave lib.kwbc
+#   group all app lib
+#
+# Directives:
+#   outdir PATH            output directory, relative to the manifest (default: build)
+#   compiler PATH          compiler launcher, relative to the manifest (optional)
+#   default NAME...        targets built when none are named on the command line
+#   target NAME SRC [OUT]  compile SRC to OUTDIR/OUT (default OUT: NAME.kwbc)
+#   group NAME DEP...      aggregate of target and/or group names
+#
+# All parsing, target expansion, ordering, and CLI logic is written in
+# Fernweave with folds and maps only; the compiler is invoked through the
+# host `run` builtin.
+
+fn choose(cond, yes, no) =
+  let picked = select(cond, yes, no)
+  in picked(null)
+
+fn fail(msg) =
+  let _ = write_err("fweave-build: error: " + msg + "\n")
+  in exit(1)
+
+fn usage() =
+  "usage: fweave-build [-f|--file MANIFEST] [--list] [TARGET ...]"
+
+fn resolve_path(base, p) =
+  choose(starts_with(p, "/"), \_ -> normpath(p), \_ -> normpath(path_join(base, p)))
+
+# ---- manifest parser ------------------------------------------------------
+
+fn strip_comment(line) = at(split(line, "#"), 0)
+
+fn parse_target(st, tokens, line_no) =
+  let n = len(tokens)
+  in choose(n != 3 and n != 4,
+       \_ -> set(st, "err", "line " + to_string(line_no) + ": target expects NAME SOURCE [OUTPUT]"),
+       \_ -> let name = at(tokens, 1)
+             let source = at(tokens, 2)
+             let output = select(n == 4, at(tokens, 3), name + ".kwbc")
+             let dup = any(st.targets, \t -> t.name == name) or any(st.groups, \g -> g.name == name)
+             in choose(dup,
+                  \_ -> set(st, "err", "line " + to_string(line_no) + ": duplicate target or group '" + name + "'"),
+                  \_ -> let tok = {name: name, source: source, output: output}
+                        in set(st, "targets", append(st.targets, tok))))
+
+fn parse_group(st, tokens, line_no) =
+  let n = len(tokens)
+  in choose(n < 3,
+       \_ -> set(st, "err", "line " + to_string(line_no) + ": group expects NAME DEP..."),
+       \_ -> let name = at(tokens, 1)
+             let deps = slice(tokens, 2, n)
+             let dup = any(st.targets, \t -> t.name == name) or any(st.groups, \g -> g.name == name)
+             in choose(dup,
+                  \_ -> set(st, "err", "line " + to_string(line_no) + ": duplicate target or group '" + name + "'"),
+                  \_ -> let g = {name: name, deps: deps}
+                        in set(st, "groups", append(st.groups, g))))
+
+fn parse_directive(tokens, line_no, st) =
+  let n = len(tokens)
+  let kw = at(tokens, 0)
+  in choose(kw == "outdir",
+       \_ -> choose(n != 2,
+              \_ -> set(st, "err", "line " + to_string(line_no) + ": outdir expects exactly one path"),
+              \_ -> set(st, "outdir", at(tokens, 1))),
+       \_ -> choose(kw == "compiler",
+         \_ -> choose(n != 2,
+                \_ -> set(st, "err", "line " + to_string(line_no) + ": compiler expects exactly one path"),
+                \_ -> set(st, "compiler", at(tokens, 1))),
+         \_ -> choose(kw == "default",
+           \_ -> choose(n < 2,
+                  \_ -> set(st, "err", "line " + to_string(line_no) + ": default expects at least one target"),
+                  \_ -> set(st, "default_targets", concat([st.default_targets, slice(tokens, 1, n)]))),
+           \_ -> choose(kw == "target",
+             \_ -> parse_target(st, tokens, line_no),
+             \_ -> choose(kw == "group",
+               \_ -> parse_group(st, tokens, line_no),
+               \_ -> set(st, "err", "line " + to_string(line_no) + ": unknown directive '" + kw + "'"))))))
+
+fn parse_line(line, line_no, st) =
+  choose(st.err != "", \_ -> st,
+    \_ -> let tokens = split_whitespace(strip_comment(line))
+          in choose(len(tokens) == 0, \_ -> st, \_ -> parse_directive(tokens, line_no, st)))
+
+fn parse_manifest_text(text) =
+  let st0 = {outdir: "build", compiler: null, default_targets: [],
+             targets: [], groups: [], err: ""}
+  in fold(enumerate(lines(text)), st0, \acc, pair ->
+    parse_line(at(pair, 1), at(pair, 0) + 1, acc))
+
+fn load_manifest(path) =
+  let abs = abspath(path)
+  let dir = dirname(abs)
+  let r = read_file(abs)
+  in choose(not(r.ok), \_ -> {ok: false, manifest_path: abs, dir: dir, state: null, error: r.error},
+       \_ -> let st = parse_manifest_text(r.value)
+             in choose(st.err != "",
+                  \_ -> {ok: false, manifest_path: abs, dir: dir, state: st, error: "manifest error: " + st.err},
+                  \_ -> {ok: true, manifest_path: abs, dir: dir, state: st, error: null}))
+
+# ---- target expansion -----------------------------------------------------
+
+fn unique(xs) =
+  fold(xs, [], \acc, x -> choose(contains(acc, x), \_ -> acc, \_ -> append(acc, x)))
+
+fn expand_once(names, groups) =
+  unique(fold(groups, names, \acc, g ->
+    choose(contains(acc, g.name), \_ -> concat([acc, g.deps]), \_ -> acc)))
+
+fn expand_names(names, groups) =
+  fold(range(0, len(groups) + 1), unique(names), \acc, i -> expand_once(acc, groups))
+
+fn unknown_names(expanded, st) =
+  filter(expanded, \nm ->
+    not(any(st.targets, \t -> t.name == nm)) and not(any(st.groups, \g -> g.name == nm)))
+
+fn default_targets(st) =
+  select(len(st.default_targets) > 0, st.default_targets, map(st.targets, \t -> t.name))
+
+fn target_display(st, t) =
+  resolve_path(st.outdir, t.output)
+
+# ---- compiler discovery ---------------------------------------------------
+
+fn find_compiler(st, manifest_dir) =
+  choose(not(is_null(st.compiler)),
+    \_ -> resolve_path(manifest_dir, st.compiler),
+    \_ -> let env = getenv("FWEAVE_COMPILER")
+          in choose(not(is_null(env)) and env != "",
+               \_ -> choose(contains(env, "/"), \_ -> abspath(env), \_ -> env),
+               \_ -> choose(exists("subprojects/compiler/fweavec"),
+                      \_ -> abspath("subprojects/compiler/fweavec"),
+                      \_ -> choose(exists(path_join(manifest_dir, "../compiler/fweavec")),
+                             \_ -> normpath(path_join(manifest_dir, "../compiler/fweavec")),
+                             \_ -> null))))
+
+fn require_compiler(comp) =
+  choose(is_null(comp),
+    \_ -> fail("no compiler found; add a 'compiler PATH' directive, set FWEAVE_COMPILER, or run from the repository root"),
+    \_ -> choose(contains(comp, "/") and not(exists(comp)),
+           \_ -> fail("compiler not found: " + comp),
+           \_ -> comp))
+
+# ---- build ----------------------------------------------------------------
+
+fn build_one(comp, manifest_dir, st, t) =
+  let src_abs = resolve_path(manifest_dir, t.source)
+  let outdir_abs = resolve_path(manifest_dir, st.outdir)
+  let out_abs = resolve_path(outdir_abs, t.output)
+  let display = target_display(st, t)
+  in choose(not(exists(src_abs)),
+       \_ -> {ok: false, value: null, error: "source file not found for target " + t.name + ": " + t.source},
+       \_ -> let mk1 = make_dir(outdir_abs)
+             in choose(not(mk1.ok), \_ -> {ok: false, value: null, error: mk1.error},
+                  \_ -> let mk2 = make_dir(dirname(out_abs))
+                        in choose(not(mk2.ok), \_ -> {ok: false, value: null, error: mk2.error},
+                             \_ -> let r = run([comp, "compile", src_abs, "-o", out_abs])
+                                   in choose(not(r.ok), \_ -> {ok: false, value: null, error: r.error},
+                                        \_ -> let res = r.value
+                                              in choose(res.status != 0,
+                                                   \_ -> {ok: false, value: null, error: "compiler failed for target " + t.name + " (status " + to_string(res.status) + ")\n" + res.stderr + res.stdout},
+                                                   \_ -> {ok: true,
+                                                          value: {name: t.name, display: display, path: out_abs},
+                                                          error: null})))))
+
+fn build_targets(comp, manifest_dir, st, targets) =
+  fold(targets, {ok: true, built: [], error: null}, \acc, t ->
+    choose(not(acc.ok), \_ -> acc,
+      \_ -> let b = build_one(comp, manifest_dir, st, t)
+            in choose(not(b.ok),
+                 \_ -> {ok: false, built: acc.built, error: b.error},
+                 \_ -> {ok: true, built: append(acc.built, b.value), error: null})))
+
+fn do_build(m, cli) =
+  let st = m.state
+  let requested = select(len(cli.targets) > 0, cli.targets, default_targets(st))
+  let expanded = expand_names(requested, st.groups)
+  let unknown = unknown_names(expanded, st)
+  in choose(len(requested) == 0,
+       \_ -> fail("no targets to build (define target lines in the manifest)"),
+       \_ -> choose(len(unknown) > 0,
+              \_ -> fail("unknown target: " + join(unknown, " ")),
+              \_ -> let comp = require_compiler(find_compiler(st, m.dir))
+                    let recs = filter(st.targets, \t -> contains(expanded, t.name))
+                    let result = build_targets(comp, m.dir, st, recs)
+                    in choose(not(result.ok),
+                         \_ -> fail(result.error),
+                         \_ -> let _ = each(result.built, \b -> print("built " + b.name + " -> " + b.display))
+                               in exit(0))))
+
+# ---- list -----------------------------------------------------------------
+
+fn do_list(m) =
+  let st = m.state
+  let comp = find_compiler(st, m.dir)
+  let comp_label = select(is_null(comp), "(none)", comp)
+  let _ = print("outdir: " + st.outdir)
+  let _ = print("compiler: " + comp_label)
+  let _ = print("default: " + join(default_targets(st), " "))
+  let _ = print("targets:")
+  let _ = each(st.targets, \t -> print("  " + t.name + ": " + t.source + " -> " + target_display(st, t)))
+  let _ = print("groups:")
+  let _ = each(st.groups, \g -> print("  " + g.name + ": " + join(g.deps, " ")))
+  in exit(0)
+
+# ---- command line ---------------------------------------------------------
+
+fn cli_step(acc, a) =
+  choose(acc.err != "", \_ -> acc,
+    \_ -> choose(acc.expect_file,
+           \_ -> choose(starts_with(a, "-") and a != "-",
+                  \_ -> set(acc, "err", "option --file requires a path before " + a),
+                  \_ -> {manifest: a, list: acc.list, targets: acc.targets,
+                         expect_file: false, err: ""}),
+           \_ -> choose(a == "-f" or a == "--file",
+                  \_ -> set(acc, "expect_file", true),
+                  \_ -> choose(starts_with(a, "--file="),
+                         \_ -> {manifest: slice(a, 7, len(a)), list: acc.list,
+                                targets: acc.targets, expect_file: false, err: ""},
+                         \_ -> choose(a == "--list",
+                                \_ -> set(acc, "list", true),
+                                \_ -> choose(starts_with(a, "-") and a != "-",
+                                       \_ -> set(acc, "err", "unknown option: " + a),
+                                       \_ -> {manifest: acc.manifest, list: acc.list,
+                                              targets: append(acc.targets, a),
+                                              expect_file: false, err: ""}))))))
+
+fn parse_cli(args) =
+  let st = fold(args, {manifest: "fernweave.build", list: false,
+                       targets: [], expect_file: false, err: ""}, cli_step)
+  in choose(st.expect_file,
+       \_ -> set(st, "err", "option --file requires a path"),
+       \_ -> st)
+
+fn main(args) =
+  let cli = parse_cli(args)
+  in choose(cli.err != "", \_ -> fail(cli.err + "\n" + usage()),
+       \_ -> let m = load_manifest(cli.manifest)
+             in choose(not(m.ok), \_ -> fail(m.error),
+                  \_ -> choose(cli.list, \_ -> do_list(m), \_ -> do_build(m, cli))))
